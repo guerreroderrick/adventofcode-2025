@@ -10,7 +10,8 @@ pub fn main() !void {
     // const part1 = try runPart1For(alloc, input, false);
     // std.debug.print("part1: {d}\n", .{part1});
 
-    const part2 = try runPart2For(alloc, input, false);
+    // const part2 = try runPart2For(alloc, input, false);
+    const part2 = try runPart2BFor(alloc, input, null, false);
     std.debug.print("part2: {d}\n", .{part2});
 }
 
@@ -22,28 +23,82 @@ fn runPart2BFor(alloc: std.mem.Allocator, input: []u8, debugRow: ?usize, debug: 
     var i: usize = 0;
     for (configs) |config| {
         i += 1;
+        if (debug and debugRow != null) {
+            if (i - 1 < debugRow.?) continue;
+            if (i - 1 > debugRow.?) return error.PastDebugRow;
+            std.debug.print("debug row: {any} == {d}\n", .{ debugRow, i - 1 });
+        }
         const solution = try solveSimpleEquations_getNumOptions(
             alloc,
             config.options,
             config.joltage,
-            debugRow == null or debugRow.? == i - 1,
+            debug and (debugRow == null or debugRow.? == i - 1),
         );
-        defer alloc.free(solution);
+        defer solution.deinit(alloc);
 
-        std.debug.print("{d}: {d}\n", .{ i, solution[0] });
-        for (solution) |val| totalCount += val;
+        if (debug) {
+            std.debug.print("options:\n", .{});
+            for (config.options) |buttons| std.debug.print("  {any}\n", .{buttons});
+            const pass = try solution.testSolution(alloc, config, debug);
+            std.debug.print("match: {any} values: {any}\n", .{ pass, config.joltage });
+        }
+        std.debug.print("{d}: {d}\n", .{ i, solution.numRemainingOptions orelse 0 });
+        totalCount += solution.numRemainingOptions orelse 0;
     }
     std.debug.print("total: {d}\n", .{totalCount});
     return error.Incomplete;
     // return totalCount;
 }
 
+const Solution = struct {
+    numRemainingOptions: ?usize,
+    valueRanges: []Range,
+    fn deinit(self: Solution, alloc: std.mem.Allocator) void {
+        alloc.free(self.valueRanges);
+    }
+    fn testSolution(self: Solution, alloc: std.mem.Allocator, config: Configuration, debug: bool) !bool {
+        std.debug.assert(self.valueRanges.len == config.options.len);
+        const joltage = try alloc.alloc(usize, config.joltage.len);
+        defer alloc.free(joltage);
+        @memset(joltage, 0);
+
+        var i: usize = 0;
+        while (i < config.options.len) : (i += 1) {
+            const range = self.valueRanges[i];
+            if (range.invalidated) continue;
+            const option = config.options[i];
+
+            var j: usize = 0;
+            var k: usize = 0;
+            while (j < joltage.len) : (j += 1) {
+                if (k >= option.len) break;
+                if (j < option[k]) continue;
+                joltage[j] += range.max;
+                k += 1;
+            }
+            if (debug) {
+                std.debug.print("{d}:{d}:{d} {s}{d},{d} joltage:{any} <= option:{any}\n", .{
+                    i,                                   j,         k,
+                    if (range.invalidated) "X" else " ", range.min, range.max,
+                    joltage,                             option,
+                });
+            }
+        }
+        i = 0;
+        while (i < joltage.len) : (i += 1) {
+            if (joltage[i] < config.joltage[i]) return error.TooLow;
+            if (joltage[i] > config.joltage[i]) return false;
+        }
+        return true;
+    }
+};
+
 fn solveSimpleEquations_getNumOptions(
     alloc: std.mem.Allocator,
     vars: []const []const usize,
     values: []const usize,
     debug: bool,
-) ![]usize {
+) !Solution {
     var equations = try Equations.init(alloc, vars, values);
     defer equations.deinit(alloc);
 
@@ -71,13 +126,44 @@ fn solveSimpleEquations_getNumOptions(
         for (augmentedRows) |row| std.debug.print("{any}\n", .{row});
     }
 
+    var loopTest: usize = 0;
     var rowChanged = true;
     while (rowChanged) {
         rowChanged = false;
-        std.mem.sort([]usize, augmentedRows, {}, AugmentedMatrixRow.absDescendingRowOrder);
+        std.mem.sort([]i64, augmentedRows, {}, AugmentedMatrixRow.leadingDescCountAscRemainingAsc);
         if (debug) {
-            std.debug.print("sort abs descending:\n", .{});
+            std.debug.print("sort leading/count/remaining:\n", .{});
             for (augmentedRows) |row| std.debug.print("{any}\n", .{row});
+        }
+        var allowedLead: usize = 0;
+        i = 0;
+        while (i < augmentedRows.len) : (i += 1) {
+            const lead = AugmentedMatrixRow.getLeadingIndex(augmentedRows[i]) orelse break;
+            if (lead >= allowedLead) {
+                allowedLead = lead + 1;
+                continue;
+            }
+            if (lead == augmentedRows.len) {
+                if (debug) std.debug.print("Lead is last column.\n", .{});
+                break;
+            }
+            rowChanged = true;
+            try AugmentedMatrixRow.reduceRow(&augmentedRows[i], augmentedRows[i - 1], debug);
+
+            loopTest += 1;
+            if (loopTest > 10000) return error.LoopTestExceeded;
+
+            var j = i + 1;
+            var nextLead: usize = 0;
+            while (j < augmentedRows.len) : (j += 1) {
+                nextLead = AugmentedMatrixRow.getLeadingIndex(augmentedRows[j]) orelse break;
+                if (nextLead != lead) break;
+                try AugmentedMatrixRow.reduceRow(&augmentedRows[j], augmentedRows[i - 1], debug);
+
+                loopTest += 1;
+                if (loopTest > 10000) return error.LoopTestExceeded;
+            }
+            break;
         }
     }
 
@@ -86,13 +172,33 @@ fn solveSimpleEquations_getNumOptions(
         std.debug.print("sort count desc val asc:\n", .{});
         for (augmentedRows) |row| std.debug.print("{any}\n", .{row});
     }
+    i = 0;
+    while (i < augmentedRows.len) : (i += 1) {
+        var j: usize = 0;
+        const matrixRowBase = i * equations.matrixWidth;
+        while (j < augmentedRows[i].len - 1) : (j += 1) {
+            equations.matrix[matrixRowBase + j] = augmentedRows[i][j];
+        }
+        equations.values[i] = augmentedRows[i][j];
+    }
+    if (debug) {
+        std.debug.print("restored: values={any}\n", .{equations.values});
+        equations.printMatrix();
+    }
 
     const valueRanges = try alloc.alloc(Range, vars.len);
-    defer alloc.free(valueRanges);
+    errdefer alloc.free(valueRanges);
     const valueMax = std.mem.max(usize, values);
     i = 0;
     while (i < vars.len) : (i += 1) {
         valueRanges[i] = .{ .max = valueMax };
+    }
+    {
+        const numOptions = Range.getNumOptions(valueRanges);
+        if (debug) {
+            std.debug.print("initial {any}\n\t{any} options => {any}\n", .{ valueRanges, numOptions, values });
+            equations.printMatrixRanges(valueRanges);
+        }
     }
 
     var rangeChanged = true;
@@ -107,6 +213,8 @@ fn solveSimpleEquations_getNumOptions(
             while (j < equations.matrixWidth) : (j += 1) {
                 const cell = equations.matrix[matrixRowBase + j];
                 if (cell == 0) continue;
+                const oldMin = valueRanges[j].min;
+                const oldMax = valueRanges[j].max;
                 var otherMinSum: i64 = 0;
                 var otherMaxSum: i64 = 0;
                 var k: usize = 0;
@@ -114,45 +222,85 @@ fn solveSimpleEquations_getNumOptions(
                     if (k == j) continue;
                     const otherCell = equations.matrix[matrixRowBase + k];
                     if (otherCell == 0) continue;
-                    otherMinSum += @intCast(valueRanges[k].min);
-                    otherMaxSum += @intCast(valueRanges[k].max);
+                    const otherMin: i64 = @intCast(if (otherCell > 0) valueRanges[k].min else valueRanges[k].max);
+                    const otherMax: i64 = @intCast(if (otherCell > 0) valueRanges[k].max else valueRanges[k].min);
+                    otherMinSum += otherCell * otherMin;
+                    otherMaxSum += otherCell * otherMax;
+                    if (i == 5) {
+                        std.debug.print("i:{d} k:{d} o:{d} omin:{d} omax:{d} Emin:{d} Emax:{d}\n", .{ i, k, otherCell, otherMin, otherMax, otherMinSum, otherMaxSum });
+                    }
                 }
-                const newMin: i64 = @max(0, value - otherMaxSum);
-                const newMax: i64 = @max(0, value - otherMinSum);
+                const rA = @mod(@max(0, value - otherMaxSum), cell);
+                const rB = @mod(@max(0, value - otherMinSum), cell);
+                if (rA != 0 or rB != 0) {
+                    std.debug.print("cell({d},{d}) remainderA: {d} - {d} = {d}, cell:{d} mod={d}\n", .{
+                        i,    j,  value, otherMaxSum, value - otherMaxSum,
+                        cell, rA,
+                    });
+                    std.debug.print("cell({d},{d}) remainderB: {d} - {d} = {d}, cell:{d} mod={d}\n", .{
+                        i,    j,  value, otherMinSum, value - otherMinSum,
+                        cell, rB,
+                    });
+                }
+                const newA: i64 = @max(0, @divTrunc(value - otherMaxSum, cell));
+                const newB: i64 = @max(0, @divTrunc(value - otherMinSum, cell));
+                const newMin = @min(newA, newB);
+                // if ((newMin == newA and rA != 0) or (newMin == newB and rB != 0)) newMin = @max(0, newMin - 1);
+                const newMax = @max(newA, newB);
+                // if ((newMax == newA and rA != 0) or (newMax == newB and rB != 0)) newMax += 1;
+                // const newMin: i64 = @max(0, @divExact(value - otherMaxSum, cell));
+                // const newMax: i64 = @max(0, @divExact(value - otherMinSum, cell));
+                var thisRangeChanged = false;
                 if (newMin > valueRanges[j].min) {
                     valueRanges[j].min = @intCast(newMin);
-                    rangeChanged = true;
+                    thisRangeChanged = true;
                 }
                 if (newMax < valueRanges[j].max) {
                     valueRanges[j].max = @intCast(newMax);
-                    rangeChanged = true;
+                    thisRangeChanged = true;
                 }
-                if (debug) std.debug.print("({d},{d}) {d} {d} : {d} {d} changed:{any}\n", .{
-                    i,            j,
-                    newMin,       newMax,
-                    otherMinSum,  otherMaxSum,
-                    rangeChanged,
+                if (valueRanges[j].min > valueRanges[j].max) {
+                    valueRanges[j].invalidated = true;
+                }
+                if (debug and thisRangeChanged) std.debug.print("cell({d},{d}) old {d},{d} : new {d},{d} : {d} {d} : {d} {d} invalidated:{any} changed:{any}\n", .{
+                    i,                          j,
+                    oldMin,                     oldMax,
+                    newMin,                     newMax,
+                    valueRanges[j].min,         valueRanges[j].max,
+                    otherMinSum,                otherMaxSum,
+                    valueRanges[j].invalidated, thisRangeChanged,
                 });
+                if (valueRanges[j].invalidated) return error.InvalidatedRange;
+                rangeChanged = rangeChanged or thisRangeChanged;
+            }
+            if (debug and rangeChanged) {
+                equations.printMatrixRanges(valueRanges);
             }
         }
 
-        const numOptions = Range.getNumOptions(valueRanges);
+        const numOptions = Range.getNumOptions(valueRanges) catch 0;
+        // |err| {
+        //     std.debug.print("too many options to count in {any}\n{any}\n", .{ valueRanges, err });
+        //     const zero: usize = 0;
+        //     return zero;
+        // };
         if (debug) {
             std.debug.print("{any}\n\t{any} options => {any}\n", .{ valueRanges, numOptions, values });
             equations.printMatrixRanges(valueRanges);
         }
     }
 
-    const numOptions = try Range.getNumOptions(valueRanges);
-    var temp = try alloc.alloc(usize, 1);
-    errdefer alloc.free(temp);
-    temp[0] = numOptions;
-    return temp;
+    const numOptions = Range.getNumOptions(valueRanges) catch null;
+    return .{
+        .numRemainingOptions = numOptions,
+        .valueRanges = valueRanges,
+    };
 }
 
 const Range = struct {
     min: usize = 0,
     max: usize = 0,
+    invalidated: bool = false,
     fn getMax(ranges: []Range) ?usize {
         var max: ?usize = null;
         for (ranges) |range| {
@@ -164,11 +312,84 @@ const Range = struct {
     }
     fn getNumOptions(ranges: []Range) !usize {
         var numOptions: usize = 1;
-        for (ranges) |range| numOptions = try std.math.mul(usize, numOptions, (range.max - range.min) + 1);
+        for (ranges) |range| {
+            if (range.invalidated) continue;
+            std.debug.assert(range.max >= range.min);
+            std.debug.assert(range.max != std.math.maxInt(usize));
+            const next: struct { usize, u1 } = @mulWithOverflow(numOptions, (range.max - range.min) + 1);
+            if (next.@"1" == 1) return error.Overflow;
+            numOptions = next.@"0";
+        }
         return numOptions;
     }
 };
 const AugmentedMatrixRow = struct {
+    fn reduceRow(row: *[]i64, reference: []i64, debug: bool) !void {
+        std.debug.assert(row.len == reference.len);
+        const start = getLeadingIndex(row.*) orelse return error.InvalidInput;
+        std.debug.assert(start == getLeadingIndex(reference));
+        std.debug.assert(start < row.len);
+
+        const gcd = std.math.gcd(@abs(reference[start]), @abs(-row.*[start]));
+        const lcm = std.math.lcm(@abs(reference[start]), @abs(-row.*[start]));
+        const signedLcm: i64 = @intCast(lcm);
+        const sourceFactor = @divExact(signedLcm, -row.*[start]);
+        const destFactor = @divExact(signedLcm, reference[start]);
+        var tempError = false;
+        if (@mod(reference[start], -row.*[start]) != 0) {
+            std.debug.print("invalid factor {any} gcd={d} lcm={d} sourceFactor={d}\n", .{ row.*, gcd, lcm, sourceFactor });
+            std.debug.print("               {any} destFactor={d}\n", .{ reference, destFactor });
+            tempError = true;
+        }
+        if (debug) {
+            std.debug.print("startIndex:{d}\n", .{start});
+            std.debug.print(" {d}\t* {any}\n", .{ sourceFactor, row.* });
+            std.debug.print("+{d}\t* {any}\n", .{ destFactor, reference });
+        }
+        var i: usize = 0;
+        while (i < row.len) : (i += 1)
+            row.*[i] = sourceFactor * row.*[i] + destFactor * reference[i];
+        if (debug) std.debug.print("=\t  {any}\n", .{row.*});
+
+        if (row.*[row.len - 1] < 0) {
+            i = 0;
+            while (i < row.len) : (i += 1)
+                row.*[i] *= -1;
+            if (debug) std.debug.print("*-1 =\t  {any}\n", .{row.*});
+        }
+    }
+    fn getLeadingIndex(row: []i64) ?usize {
+        var i: usize = 0;
+        while (i < row.len) : (i += 1) {
+            if (row[i] != 0) return i;
+        }
+        return null;
+    }
+    fn leadingDescCountAscRemainingAsc(_: void, r1: []i64, r2: []i64) bool {
+        std.debug.assert(r1.len == r2.len);
+        var i: usize = 0;
+        var c1: usize = 0;
+        var c2: usize = 0;
+        var v1: i64 = 0;
+        var v2: i64 = 0;
+        var firstDigitFound = false;
+        while (i < r1.len) : (i += 1) {
+            const digit1: usize = if (r1[i] == 0) 0 else 1;
+            const digit2: usize = if (r2[i] == 0) 0 else 1;
+            v1 += r1[i];
+            v2 += r2[i];
+            c1 += digit1;
+            c2 += digit2;
+            if (!firstDigitFound) {
+                firstDigitFound = digit1 > 0 or digit2 > 0;
+                if (digit1 > 0 and digit2 == 0) return true;
+                if (digit1 == 0 and digit2 > 0) return false;
+            }
+        }
+        if (c1 < c2) return true;
+        if (c1 > c2) return false;
+        return v1 < v2;
+    }
     fn countAscValAsc(_: void, r1: []usize, r2: []usize) bool {
         std.debug.assert(r1.len == r2.len);
         var i: usize = 0;
@@ -202,10 +423,10 @@ const AugmentedMatrixRow = struct {
 
 const Equations = struct {
     equations: []IndexList,
-    values: []const i64,
+    values: []i64,
     matrixWidth: usize,
     matrixHeight: usize,
-    matrix: []const i64,
+    matrix: []i64,
     const IndexList = std.ArrayList(usize);
     fn deinit(self: *Equations, alloc: std.mem.Allocator) void {
         alloc.free(self.matrix);
@@ -314,7 +535,7 @@ fn runPart2For(alloc: std.mem.Allocator, input: []u8, debug: bool) !u64 {
             i,
             &start,
             started,
-            10 * 60_000,
+            std.math.maxInt(usize) / std.time.ns_per_ms,
             debug,
         );
         totalCount += count;
@@ -506,7 +727,7 @@ const Configuration = struct {
                 try tests.append(alloc, nextState);
                 if (nextState.matches(self.requirement)) {
                     if (timerPrinted) std.debug.print("\n", .{});
-                    std.debug.print("[{d}] found solution {f} after {d}\n", .{ configNum, nextState, nextState.numPresses });
+                    if (debug) std.debug.print("[{d}] found solution {f} after {d}\n", .{ configNum, nextState, nextState.numPresses });
                     return nextState.numPresses;
                 }
             }
@@ -625,7 +846,7 @@ const Configuration = struct {
                 try tests.append(alloc, nextState);
                 if (compare == 0) {
                     if (timerPrinted) std.debug.print("\n", .{});
-                    std.debug.print("[{d}] found solution {f} after {d}\n", .{ configNum, nextState, nextState.numPresses });
+                    if (debug) std.debug.print("[{d}] found solution {f} after {d}\n", .{ configNum, nextState, nextState.numPresses });
                     return nextState.numPresses;
                 }
             }
@@ -837,8 +1058,11 @@ test "part 2 b should run for input" {
     const input = try getInput(alloc);
     defer alloc.free(input);
 
-    const part2 = runPart2BFor(alloc, input, 0, true) catch |err| {
-        _ = runPart2BFor(alloc, input, null, true) catch {};
+    const part2 = runPart2BFor(alloc, input, null, true) catch |err| {
+        // const part2 = runPart2BFor(alloc, input, 2, true) catch |err| {
+        // const part2 = runPart2BFor(alloc, input, 3, true) catch |err| {
+        // const part2 = runPart2BFor(alloc, input, 8, true) catch |err| {
+        // _ = runPart2BFor(alloc, input, null, true) catch {};
         return err;
     };
     std.testing.expectEqual(1, part2) catch |err| {
@@ -847,22 +1071,22 @@ test "part 2 b should run for input" {
     };
 }
 
-test "part 2 b example should be 33" {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    var alloc = gpa.allocator();
+// test "part 2 b example should be 33" {
+//     var gpa = std.heap.DebugAllocator(.{}){};
+//     var alloc = gpa.allocator();
 
-    const example = try getExample(alloc);
-    defer alloc.free(example);
+//     const example = try getExample(alloc);
+//     defer alloc.free(example);
 
-    // const part2 = runPart2BFor(alloc, example, null, false) catch |err| {
-    //     _ = runPart2BFor(alloc, example, null, true) catch {};
-    //     return err;
-    // };
-    // std.testing.expectEqual(33, part2) catch |err| {
-    //     _ = runPart2BFor(alloc, example, null, true) catch {};
-    //     return err;
-    // };
-}
+//     const part2 = runPart2BFor(alloc, example, null, true) catch |err| {
+//         // _ = runPart2BFor(alloc, example, null, true) catch {};
+//         return err;
+//     };
+//     std.testing.expectEqual(33, part2) catch |err| {
+//         _ = runPart2BFor(alloc, example, null, true) catch {};
+//         return err;
+//     };
+// }
 test "part 2 example should be 33" {
     var gpa = std.heap.DebugAllocator(.{}){};
     var alloc = gpa.allocator();
