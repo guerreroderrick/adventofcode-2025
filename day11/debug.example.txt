@@ -1,0 +1,18 @@
+
+aaa: you hhh
+you: bbb ccc
+bbb: ddd eee
+ccc: ddd eee fff
+ddd: ggg
+eee: out
+fff: out
+ggg: out
+hhh: ccc fff iii
+iii: out
+
+(x)you,(x)bbb,(x)ccc,(x)ddd,(x)eee,(x)fff,(x)ggg
+
+you-bbb---+(2)---ddd-ggg------\
+   \     /  +(2)-eee-----+(3)--+(5)-out
+    ccc-/--/-----fff----/
+
