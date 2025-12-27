@@ -91,6 +91,7 @@ fn runPart1For(alloc: std.mem.Allocator, input: []u8, maxIterations: usize, debu
 const Block = struct {
     lines: []const []u8,
     bitLines: []const u64,
+    numDots: u64,
     fn deinit(self: Block, alloc: std.mem.Allocator) void {
         for (self.lines) |line| alloc.free(line);
         alloc.free(self.lines);
@@ -169,9 +170,15 @@ const Block = struct {
         const bitBlock = try _bitsFromBlock(alloc, block);
         errdefer alloc.free(bitBlock);
 
+        var numDots: u64 = 0;
+        for (block) |row| for (row) |c| if (c == '#') {
+            numDots += 1;
+        };
+
         return .{
             .lines = block,
             .bitLines = bitBlock,
+            .numDots = numDots,
         };
     }
     fn permute(self: Block, alloc: std.mem.Allocator) ![]Block {
@@ -482,6 +489,12 @@ const Grid = struct {
         var numBlocks: usize = 0;
         for (self.requirements) |req| numBlocks += req;
 
+        var totalDots: usize = 0;
+        var i: usize = 0;
+        while (i < self.requirements.len) : (i += 1) {
+            totalDots += self.requirements[i] * buckets[i][0].numDots;
+        }
+
         var reduction: u64 = 0;
         if (self.requirements.len > 4) {
             const min3or4 = @min(self.requirements[3], self.requirements[4]);
@@ -492,8 +505,13 @@ const Grid = struct {
         const maxTaken = numBlocks * maxWidth * maxLength;
         const boundGuess = maxTaken - reduction;
         const gridArea = self.width * self.length;
-        const pass = boundGuess < gridArea;
-        if (debug) std.debug.print("check full fit {f} for {d} blocks max size {d}x{d}, upperBound={d} - compressed {d} = {d} in grid area {d}, pass={any}\n", .{
+        const pass = boundGuess <= gridArea;
+        const dotsPass = totalDots < gridArea;
+        if (pass != dotsPass) {
+            return error.DebugStop;
+        }
+        const diff: i64 = if (pass) 0 else @as(i64, @intCast(boundGuess)) - @as(i64, @intCast(gridArea));
+        if (debug and !pass) std.debug.print("check full fit {f} for {d} blocks max size {d}x{d}, upperBound={d} compressed {d} = {d} in grid {d} ({d})=> {d}, pass={any}\n", .{
             self,
             numBlocks,
             maxWidth,
@@ -502,6 +520,8 @@ const Grid = struct {
             reduction,
             boundGuess,
             gridArea,
+            totalDots,
+            diff,
             pass,
         });
         return pass;
